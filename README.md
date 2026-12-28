@@ -429,7 +429,41 @@ Issue reports: secrets `PMO_API_URL` and `PMO_API_KEY` (the `dobre-mleko.app` ke
 
 The whitelist and settings are managed at `https://<WEB_HOST>/admin/` (see dobre-mleko-web). Changing `ADMIN_EMAILS` needs the secret
 edited and the "Build and deploy" workflow re-run. After the first run, make the GHCR package public or add an
-image pull secret. Back up both the Postgres volume and the photo volume: the database refers to files by hash.
+image pull secret.
+
+### Backups
+
+Every night at 3:45 (Warsaw) the CronJob `backup` copies the database and the photos to `/mnt/backup/dobre-mleko` on the
+server's second disk, a [restic](https://restic.net) repository, and checks it. Unchanged photos take no extra space.
+It keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies.
+
+The copies are on another disk than the data, but in the same server: they help after a mistake, a bad update or a
+failure of the system disk, **not when the whole server is lost**. They don't hold the repository's secrets.
+
+The workflow **Backups** fails when the last good copy is over a day old, so GitHub sends an e-mail. Started by hand, it
+makes a copy right away.
+
+The disk is mounted at `/mnt/backup` by its line in `/etc/fstab`, and shared with `garden`. When it isn't
+mounted, copies fail instead of filling the system disk. A new server needs such a disk and the directory
+`/mnt/backup/dobre-mleko` (`sudo mkdir`) before its first copy.
+
+To restore, on the server:
+
+```sh
+kubectl -n dobre-mleko create job --from=cronjob/backup before-restore     # keep the present state too
+kubectl -n dobre-mleko wait --for=condition=complete job/before-restore --timeout=1h
+kubectl -n dobre-mleko logs job/before-restore                             # lists the copies: pick an ID
+
+kubectl -n dobre-mleko scale deployment/api --replicas=0
+kubectl -n dobre-mleko wait --for=delete pod -l app=api
+kubectl -n dobre-mleko create job --from=cronjob/restore restore --dry-run=client -o yaml |
+  sed 's/value: latest/value: 1a2b3c4d/' | kubectl apply -f -         # the ID; `latest` would be the copy just made
+kubectl -n dobre-mleko wait --for=condition=complete job/restore --timeout=1h
+kubectl -n dobre-mleko scale deployment/api --replicas=1
+kubectl -n dobre-mleko delete job before-restore restore
+```
+
+The database is replaced whole or not at all, and only while the API is stopped. Photos from the copy are put back, and newer files stay on the disk.
 
 ### API docs
 
