@@ -433,12 +433,18 @@ image pull secret.
 
 ### Backups
 
-Every night at 3:45 (Warsaw) the CronJob `backup` copies the database and the photos to `/mnt/backup/dobre-mleko` on the
-server's second disk, a [restic](https://restic.net) repository, and checks it. Unchanged photos take no extra space.
-It keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies.
+Every night at 3:45 (Warsaw) the CronJob `backup` copies the database and the photos to two
+[restic](https://restic.net) repositories and checks them:
 
-The copies are on another disk than the data, but in the same server: they help after a mistake, a bad update or a
-failure of the system disk, **not when the whole server is lost**. They don't hold the repository's secrets.
+- `/mnt/backup/dobre-mleko` on the server's second disk, for mistakes, bad updates and a failure of the system disk,
+- `dobre-mleko` in the bucket `walczaki-backup` in Cloudflare R2, encrypted, for when the whole server is lost.
+
+Each keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies. Unchanged photos take no extra space. The
+repository's secrets are not in the copies.
+
+The keys to R2 and the password of the copies there are in the secret `backup-r2`, made by hand as described in
+[garden](https://github.com/mwalczak/garden#backups), here in the namespace `dobre-mleko`. **Without the password the
+copies in R2 can't be read.** Without the secret, only the copy on the server is made.
 
 The workflow **Backups** fails when the last good copy is over a day old, so GitHub sends an e-mail. Started by hand, it
 makes a copy right away.
@@ -462,6 +468,10 @@ kubectl -n dobre-mleko wait --for=condition=complete job/restore --timeout=1h
 kubectl -n dobre-mleko scale deployment/api --replicas=1
 kubectl -n dobre-mleko delete job before-restore restore
 ```
+
+To take the copy from R2, where the IDs differ, also add `-e 's/value: server/value: r2/'` to `sed` (and `-e` before the
+other expression). The job `before-restore` lists the copies of both. On a new server skip that job and take
+`latest`, before the first nightly copy.
 
 The database is replaced whole or not at all, and only while the API is stopped. Photos from the copy are put back, and newer files stay on the disk.
 
