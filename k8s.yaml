@@ -148,6 +148,166 @@ spec:
     - port: 80
       targetPort: 8080
 ---
+# Every night: a copy of the database and the photos in a restic repository on the server's second disk. See "Backups" in the README.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup
+  namespace: dobre-mleko
+data:
+  backup.sh: |
+    set -eu
+    # Not encrypted: it lies next to the original data, and a password could only get lost.
+    restic() { command restic --insecure-no-password "$@"; }
+    # 10: there is no repository yet. Any other failure must not start a new one.
+    code=0; restic cat config >/dev/null || code=$?
+    case $code in
+      0) ;;
+      10) restic init ;;
+      *) exit $code ;;
+    esac
+    restic unlock # only locks left by a run that died
+    restic backup --host dobre-mleko /dump/mleko.dump /data/photos
+    restic forget --host dobre-mleko --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --keep-yearly 10 --prune
+    restic check
+    df -h /backups
+  restore-database.sh: |
+    set -eu
+    # Into a new database, which takes the old one's place only when it is complete. The rename fails, changing nothing,
+    # while the API is connected.
+    psql -q -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE IF EXISTS restored' -c 'CREATE DATABASE restored TEMPLATE template0'
+    pg_restore --exit-on-error -d restored /dump/mleko.dump
+    psql -q -d postgres -v ON_ERROR_STOP=1 \
+      -c 'BEGIN; ALTER DATABASE mleko RENAME TO replaced; ALTER DATABASE restored RENAME TO mleko; COMMIT' \
+      -c 'DROP DATABASE replaced'
+    echo 'Database restored'
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup
+  namespace: dobre-mleko
+spec:
+  schedule: '45 3 * * *' # the garden app's backup runs at 3:30
+  timeZone: Europe/Warsaw
+  concurrencyPolicy: Forbid
+  # Still runs if the server was down at the time.
+  startingDeadlineSeconds: 43200
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels: { app: backup }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # The database goes first: photos are written before their row, so every photo in the dump has its file, unless
+          # it is deleted in these seconds.
+          initContainers:
+            - name: dump
+              image: postgis/postgis:16-3.5-alpine
+              command: [pg_dump, --format=custom, --compress=0, --file=/dump/mleko.dump] # restic compresses
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: mleko }
+                - { name: PGDATABASE, value: mleko }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: dobre-mleko, key: POSTGRES_PASSWORD } }
+              volumeMounts:
+                - { name: dump, mountPath: /dump }
+              resources:
+                limits: { memory: 128Mi }
+          containers:
+            - name: restic
+              image: restic/restic:0.20.0
+              command: [sh, /scripts/backup.sh]
+              env:
+                - { name: RESTIC_REPOSITORY, value: /backups }
+                - { name: RESTIC_CACHE_DIR, value: /tmp/cache }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+                - { name: tmp, mountPath: /tmp }
+                - { name: photos, mountPath: /data/photos, readOnly: true }
+                - { name: backups, mountPath: /backups }
+              resources:
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { memory: 512Mi }
+          volumes:
+            - name: scripts
+              configMap: { name: backup }
+            - name: dump
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            - name: photos
+              persistentVolumeClaim: { claimName: photos }
+            # On the server's second disk. A plain directory, not a volume claim, so that deleting the namespace doesn't
+            # delete the copies. It must exist: without the disk the job fails, rather than fill the system disk.
+            - name: backups
+              hostPath: { path: /mnt/backup/dobre-mleko, type: Directory }
+---
+# Never runs by itself: the README says how to restore with it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restore
+  namespace: dobre-mleko
+spec:
+  schedule: '0 0 1 1 *'
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: { app: restore }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          initContainers:
+            - name: fetch
+              image: restic/restic:0.20.0
+              # Photos added since the copy stay on the disk.
+              command: [restic, --insecure-no-password, restore, $(SNAPSHOT), --host, dobre-mleko, --target, /]
+              env:
+                - { name: SNAPSHOT, value: latest }
+                - { name: RESTIC_REPOSITORY, value: /backups }
+                - { name: RESTIC_CACHE_DIR, value: /tmp/cache }
+              volumeMounts:
+                - { name: dump, mountPath: /dump }
+                - { name: tmp, mountPath: /tmp }
+                - { name: photos, mountPath: /data/photos }
+                - { name: backups, mountPath: /backups }
+          containers:
+            - name: database
+              image: postgis/postgis:16-3.5-alpine
+              command: [sh, /scripts/restore-database.sh]
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: mleko }
+                - { name: PGDATABASE, value: mleko }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: dobre-mleko, key: POSTGRES_PASSWORD } }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+          volumes:
+            - name: scripts
+              configMap: { name: backup }
+            - name: dump
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            - name: photos
+              persistentVolumeClaim: { claimName: photos }
+            - name: backups
+              hostPath: { path: /mnt/backup/dobre-mleko, type: Directory }
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
